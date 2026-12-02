@@ -22,18 +22,27 @@ namespace Meltype.Ime;
 /// </summary>
 public sealed class MeltypeRuntime : IDisposable
 {
+    private const int ConversionRefreshWindowMs = 32;
+
     private readonly string _userDirectory;
     private readonly CompositionServices _shared;
     private readonly Lazy<ScoreEngine> _directEngine;
     private readonly INowPlayingSource? _nowPlaying;
     private readonly List<IDisposable> _converters = [];
+    private readonly object _conversionRefreshGate = new();
+    private ITimer? _conversionRefresh;
+    private bool _conversionRefreshPending;
     // 入力していない間も、ほかのプロセス (設定アプリ・エディター) による config.json・学習データ・定型文の書き換えを読む
     // (config.json を読み直したら SettingsChanged を出す)
     private readonly Timer _settingsCheck;
 
     /// <param name="dataDirectory">設定・辞書・学習データの置き場所 (<see cref="AppPaths.DataDirectory"/>。テストでは一時フォルダー)。</param>
     /// <param name="nowPlaying">再生中の曲を OS から読み始める (テストでは読まない)。</param>
-    public MeltypeRuntime(string dataDirectory, bool nowPlaying = false)
+    public MeltypeRuntime(string dataDirectory, bool nowPlaying = false) : this(dataDirectory, TimeProvider.System, nowPlaying)
+    {
+    }
+
+    internal MeltypeRuntime(string dataDirectory, TimeProvider timeProvider, bool nowPlaying = false)
     {
         DataDirectory = dataDirectory;
         Directory.CreateDirectory(dataDirectory);
@@ -76,6 +85,7 @@ public sealed class MeltypeRuntime : IDisposable
             Learning.Refresh();
             Snippets.Refresh();
         }, null, SettingsFile.CheckIntervalMs, SettingsFile.CheckIntervalMs);
+        _conversionRefresh = timeProvider.CreateTimer(NotifyConversionRefresh, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>既定の保存場所 (<see cref="AppPaths.DataDirectory"/>) で作る。旧名 (AutoIME) の保存場所があれば、先に移す。</summary>
@@ -127,7 +137,9 @@ public sealed class MeltypeRuntime : IDisposable
     public bool StartConverter(string appDirectory, IMozcHelper? mozc = null)
     {
         var converter = CreateConverter(appDirectory, mozc);
+        if (_converter is not null) _converter.ResultReady -= ScheduleConversionRefresh;
         _converter = converter;
+        converter.ResultReady += ScheduleConversionRefresh;
         converter.WarmUp();
         return converter.MozcInstalled;
     }
@@ -136,11 +148,35 @@ public sealed class MeltypeRuntime : IDisposable
 
     private HybridConverter Converter => _converter ?? throw new InvalidOperationException("変換エンジンを先に用意してください (StartConverter)");
 
-    /// <summary>変換エンジンの答えが後から届いた (入力欄に refresh を送る)。ワーカーのスレッドで呼ぶ。<see cref="StartConverter"/> の後に登録する。</summary>
-    public event Action? ConversionReady
+    /// <summary>後から届いた変換結果を入力欄に反映できる。近い時刻の通知はまとめてバックグラウンドから送る。</summary>
+    public event Action? ConversionReady;
+
+    internal void ScheduleConversionRefresh()
     {
-        add => Converter.ResultReady += value;
-        remove => Converter.ResultReady -= value;
+        lock (_conversionRefreshGate)
+        {
+            if (_conversionRefresh is null || _conversionRefreshPending) return;
+            _conversionRefreshPending = true;
+            _conversionRefresh.Change(TimeSpan.FromMilliseconds(ConversionRefreshWindowMs), Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void NotifyConversionRefresh(object? unused)
+    {
+        lock (_conversionRefreshGate)
+        {
+            if (_conversionRefresh is null) return;
+            _conversionRefreshPending = false;
+        }
+
+        try
+        {
+            ConversionReady?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"変換結果の通知に失敗しました: {ex}");
+        }
     }
 
     /// <summary>
@@ -285,6 +321,12 @@ public sealed class MeltypeRuntime : IDisposable
 
     public void Dispose()
     {
+        lock (_conversionRefreshGate)
+        {
+            _conversionRefresh?.Dispose();
+            _conversionRefresh = null;
+        }
+        if (_converter is not null) _converter.ResultReady -= ScheduleConversionRefresh;
         _settingsCheck.Dispose();
         _nowPlaying?.Dispose();
         _keyCountSave?.Dispose();
