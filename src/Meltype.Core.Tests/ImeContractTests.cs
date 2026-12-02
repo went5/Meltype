@@ -1199,6 +1199,36 @@ internal static class ImeContractTests
     }
 
     [Test]
+    public static void LiveConversion_KeepsTheShownKanjiWhileTypingTheRest()
+    {
+        using var release = new ManualResetEventSlim();
+        using var ready = new AutoResetEvent(false);
+        ConversionClause[] first = [new("へんかん", "変換")];
+        ConversionClause[] full = [new("へんかんの", "変換の"), new("とちゅう", "途中")];
+        using var converter = new BackgroundCallbackConverter((reading, _) => reading switch
+        {
+            "へんかん" => first,
+            "へんかんのとちゅう" when release.Wait(5000) => full,
+            _ => null,
+        }, _ => []);
+        converter.ResultReady += () => ready.Set();
+        var front = new Front { Converter = converter, LateResults = true };
+        front.Settings.LiveConversion = true;
+
+        front.Type("hennkann");
+        Assert.True(ready.WaitOne(5000), "最初の変換結果が届く");
+        Assert.Equal("変換", View(front.Event("ConversionFinished")).GetProperty("text").GetString(), front.Trace);
+        Assert.Equal("変換のと", View(front.Type("noto")[^1]).GetProperty("text").GetString(), front.Trace);
+        Assert.Equal("変換のとちゅう", View(front.Type("chuu")[^1]).GetProperty("text").GetString(), front.Trace);
+
+        release.Set();
+        Assert.True(ready.WaitOne(5000), "文全体の変換結果が届く");
+        Assert.Equal("変換の途中", View(front.Event("ConversionFinished")).GetProperty("text").GetString(), front.Trace);
+        front.Key(VirtualKeys.Return);
+        Assert.Equal("変換の途中", front.Document, front.Trace);
+    }
+
+    [Test]
     public static void LateResults_TakesEffectAfterTheHostIsCreated()
     {
         // fcitx5 は入力欄を作ってから、答えを後から受け取ると知らせる (meltype_set_conversion_ready)。その後のキーは答えを待たない

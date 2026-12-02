@@ -62,6 +62,40 @@ internal static class LiveConversion
     internal static ComposedText CurrentComposed(CompositionInput input, CompositionEnv env, bool final) =>
         ComposedBeforeCaret(input, env, final) + ComposedText.Kana(CompositionText.TailText(input.Text));
 
+    internal static ComposedText Preview(CompositionState state, CompositionInput input, CompositionEnv env)
+    {
+        if (!env.LateResults || !env.Settings.LiveConversion || input.Text is not { Mode: DisplayMode.Auto, Caret: null })
+        {
+            state.LivePreview = null;
+            return CurrentComposed(input, env, final: true);
+        }
+
+        var reading = CompositionText.Read(input.Text, env);
+        var clauses = CompositionText.Clauses(reading, env, final: true, Answer(input, env, wait: false));
+        var raw = input.Text.TypedRaw;
+        if (state.LivePreview is { } last && raw.StartsWith(last.Raw, StringComparison.Ordinal) &&
+            clauses is [TypingClause.Converted { Clause.EngineCandidates: null } pending, ..] && pending.Text == pending.Reading)
+        {
+            List<TypingClause> kept = [];
+            var offset = 0;
+            foreach (var clause in last.Clauses)
+            {
+                if (clause is not TypingClause.Converted { Clause.EngineCandidates: not null } previous ||
+                    !pending.Reading.AsSpan(offset).StartsWith(previous.Reading, StringComparison.Ordinal)) break;
+                kept.Add(previous.WithPending(""));
+                offset += previous.Reading.Length;
+            }
+            if (offset > 0)
+            {
+                kept.Add(new TypingClause.Kana(pending.Reading[offset..], pending.Pending));
+                kept.AddRange(clauses.Skip(1));
+                clauses = kept;
+            }
+        }
+        state.LivePreview = (raw, clauses);
+        return CompositionText.Shown(clauses, reading);
+    }
+
     // 読みの途中を直している間の、カーソルより前 (後ろはひらがなのまま足す)
     private static ComposedText ComposedBeforeCaret(CompositionInput input, CompositionEnv env, bool final) =>
         CompositionText.Compose(CompositionText.Read(input.Text, env), env, final, Answer(input, env, wait: false));

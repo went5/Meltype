@@ -162,6 +162,7 @@ internal static class CompositionLifecycle
         };
         // ライブ変換の控えは 1 回の入力の間だけ使う (前の入力の後に登録した語・変わった設定・変換エンジンの失敗を持ち越さない)
         state.LiveCache.Clear();
+        state.LivePreview = null;
         state.Scene = new CompositionScene.Typing(input);
         return input;
     }

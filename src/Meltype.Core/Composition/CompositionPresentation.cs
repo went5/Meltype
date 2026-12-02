@@ -9,6 +9,7 @@ internal static class CompositionPresentation
 {
     internal static void UpdateView(CompositionState state, CompositionEnv env)
     {
+        if (state.Scene is not CompositionScene.Typing) state.LivePreview = null;
         // 英数状態の判定中は何も表示しない (英語ならそのまま出るだけ)。
         var view = state.Scene.Match(new CompositionScene.Cases<ComposedView?>
         {
